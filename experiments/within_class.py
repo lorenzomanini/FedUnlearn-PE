@@ -273,7 +273,7 @@ def _named_like(flat, model):
 
 
 def _score(model, train, target_indices, swap_indices, config, seed, device,
-           sample_indices=None, cross_indices=None):
+           sample_indices=None, cross_indices=None, return_basis=False):
     generator = torch.Generator().manual_seed(seed)
 
     def sample(indices, cap, source=generator):
@@ -339,7 +339,8 @@ def _score(model, train, target_indices, swap_indices, config, seed, device,
     timings['score_seconds'] = time.perf_counter() - started
     return scores, {'sample_indices': samples, 'evals_H': score['evals_H'],
                     'projected_target': score['projected_target'],
-                    'diagnostics': diagnostics, 'timings': timings}
+                    'diagnostics': diagnostics, 'timings': timings,
+                    **({'basis': basis} if return_basis else {})}
 
 
 def _audit(recovered, original, shapes, bits):

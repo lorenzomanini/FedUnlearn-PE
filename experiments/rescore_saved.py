@@ -10,6 +10,15 @@ This script reloads them and evaluates, on the *same* original model:
   contrast   [U (B - I)_+^2 U^T]_ii, the core with the isotropic part removed
   diag_exact (h_T / h)^2 from exact GGN diagonals on all training records
   diag_mc    the TMLR diagonal arm (Monte-Carlo GGN diagonal)
+  proj_diag  ([U F U^T]_ii / [U Lambda U^T]_ii)^2, the diagonal ratio of the core's own
+             projected operators: same subspace and curvature records as core, which
+             uses the full matrices of these operators
+  ssd_ratio  (f_i / o_i)^2 from the SSD importances below, reset and recovered like the
+             other arms
+  ssd        Selective Synaptic Dampening (Foster et al., AAAI 2024) as in its official
+             ssd.py: weights with f_i > alpha o_i are multiplied by min(lambda o_i / f_i, 1),
+             at each --ssd-alphas value, measured as published (no recovery) and after
+             this script's recovery of the dampened weights
 
 plus a layer-matched random reset per arm, fine-tuning all weights without a reset,
 and resetting the forget class's row of the output layer. Each model is measured
@@ -17,6 +26,12 @@ against the gold model: per-class test accuracy, agreement and Jensen-Shannon
 divergence on retained-class test inputs, and a linear probe for the forget class on
 frozen penultimate features. Because every arm shares one original model, arm
 differences can be tested pairwise across repetitions.
+
+f_i and o_i are SSD's importances: squared batch-mean cross-entropy gradients in
+evaluation mode, averaged over the batches of unshuffled loaders on the target records
+(f) and on the retained followed by the target records (o). Since o contains the
+target's batches, f_i / o_i stays below about N / N_T, so the official ResNet value
+alpha = 10 can select nothing when the target holds about 10% of the training data.
 
 Usage (inside a GPU job):
   python -m experiments.rescore_saved --suite stat_tests/TMLR/<suite>_job_<id>/<suite> \
@@ -34,7 +49,7 @@ import torch
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import roc_auc_score
 from torch import nn
-from torch.utils.data import DataLoader, Subset
+from torch.utils.data import ConcatDataset, DataLoader, Subset
 
 from experiments import runner
 from experiments.datasets import get_datasets
@@ -84,8 +99,52 @@ def arms_from_core(score):
     ratio[ok] = core[ok] / leverage[ok]
     mu, V = torch.linalg.eigh(B)
     contrast = ((U @ (V @ torch.diag((mu - 1).clamp_min(0)) @ V.T)) ** 2).sum(1)
+    F = score['projected_target'].double()
+    F = (F + F.T) / 2
+    target_diag = ((U @ F) * U).sum(1)                   # [U F U^T]_ii
+    full_diag = (U ** 2) @ score['evals_H'].double()     # [U Lambda U^T]_ii > 0 where ok
+    proj_diag = torch.zeros_like(core)
+    keep = ok & (target_diag > 0)  # nonpositive target curvature scores zero, as in diag_*
+    proj_diag[keep] = (target_diag[keep] / full_diag[keep]) ** 2
     return {'core': core, 'leverage': leverage, 'ratio': ratio, 'contrast': contrast,
-            'isotropic_share': B.shape[0] / float((mu ** 2).sum())}
+            'proj_diag': proj_diag, 'isotropic_share': B.shape[0] / float((mu ** 2).sum())}
+
+
+def ssd_importance(model, dataset, device, batch_size):
+    """SSD's calc_importance: mean over unshuffled batches of the squared batch-mean gradient."""
+    model = copy.deepcopy(model).to(device).eval()
+    loss_fn = nn.CrossEntropyLoss()
+    importance = {name: torch.zeros_like(p) for name, p in model.named_parameters()}
+    batches = 0
+    for x, y in DataLoader(dataset, batch_size=batch_size, shuffle=False):
+        model.zero_grad(set_to_none=True)
+        loss_fn(model(x.to(device)), y.to(device)).backward()
+        for name, p in model.named_parameters():
+            if p.grad is not None:
+                importance[name] += p.grad.square()
+        batches += 1
+    return {name: (value / batches).cpu() for name, value in importance.items()}
+
+
+@torch.no_grad()
+def ssd_dampen(model, full_importance, forget_importance, alpha, dampening):
+    """SSD's modify_weight on a copy; also returns the selected coordinates."""
+    model = copy.deepcopy(model)
+    chosen = {}
+    for name, p in model.named_parameters():
+        f, o = forget_importance[name], full_importance[name]
+        where = f > alpha * o
+        p[where] *= (dampening * o[where] / f[where]).clamp(max=1)
+        chosen[name] = torch.argwhere(where)
+    return model, chosen
+
+
+def ssd_ratio(forget_importance, full_importance):
+    """SSD's selection statistic, squared like the diagonal scores, zero where undefined."""
+    ratio = torch.zeros_like(full_importance, dtype=torch.float64)
+    ok = (full_importance > 0) & (forget_importance > 0)
+    ratio[ok] = (forget_importance[ok].double() / full_importance[ok].double()) ** 2
+    return ratio
 
 
 @torch.no_grad()
@@ -135,14 +194,20 @@ def main():
     ap.add_argument('--checkpoint-dir', help='baseline checkpoint root; defaults to --suite')
     ap.add_argument('--forget-class', type=int, default=5)
     ap.add_argument('--reps', default='0-19')
-    ap.add_argument('--arms', default='core,leverage,ratio,contrast,diag_exact,diag_mc')
+    ap.add_argument('--arms', default='core,leverage,ratio,contrast,diag_exact,diag_mc,proj_diag,ssd_ratio,ssd')
     ap.add_argument('--random-for', default='core,diag_exact,ratio')
     ap.add_argument('--reset', default='initial', choices=['initial', 'zero'])
     ap.add_argument('--recovery-epochs', type=int, default=1)
     ap.add_argument('--selection', default='layer', choices=['layer', 'global'])
+    ap.add_argument('--ssd-alphas', type=lambda s: [float(v) for v in s.split(',')], default='1.5,2,3,5,7.5,10',
+                    help='SSD selection thresholds alpha; the official ResNet value is 10')
+    ap.add_argument('--ssd-lambda', type=float, default=1.0, help='SSD dampening constant (official: 1)')
+    ap.add_argument('--ssd-batch-size', type=int, default=64,
+                    help='SSD importance batch size (official: 64 for class, 128 for random forgetting)')
     ap.add_argument('--device', default='cuda')
     ap.add_argument('--output', required=True)
     args = ap.parse_args()
+    arms = args.arms.split(',')
     device = torch.device(args.device)
     runner.set_device(device)
     runner.set_batch_sizes(128, 128, 128, 128)
@@ -185,7 +250,7 @@ def main():
         retained_ds, target_ds = Subset(train_dataset, retained), Subset(train_dataset, target)
 
         scores, timing = {}, {}
-        needs_core = {'core', 'leverage', 'ratio', 'contrast'} & set(args.arms.split(','))
+        needs_core = {'core', 'leverage', 'ratio', 'contrast', 'proj_diag'} & set(arms)
         if needs_core:
             t = time.perf_counter()
             seed = config.get('spectral_seed', 0)
@@ -209,17 +274,34 @@ def main():
                 scores[name] = flat_named(original, flat)
             timing['core_seconds'] = time.perf_counter() - t
         for method, name in (('diag_ggn', 'diag_exact'), ('diag_ggn_mc', 'diag_mc')):
-            if name in args.arms.split(','):
+            if name in arms:
                 t = time.perf_counter()
                 # client 1 is the target; the total runs over all training records
                 scores[name] = compute_client_information(
                     1, original, loss_class(), [retained_ds, target_ds], method=method,
                     learning_rate=config['learning_rate'], momentum=config['momentum'])
                 timing[f'{name}_seconds'] = time.perf_counter() - t
+        if {'ssd', 'ssd_ratio'} & set(arms):
+            t = time.perf_counter()
+            forget_imp = ssd_importance(original, target_ds, device, args.ssd_batch_size)
+            full_imp = ssd_importance(original, ConcatDataset([retained_ds, target_ds]), device,
+                                      args.ssd_batch_size)
+            if 'ssd_ratio' in arms:
+                scores['ssd_ratio'] = {n: ssd_ratio(forget_imp[n], full_imp[n]) for n in full_imp}
+            timing['ssd_importance_seconds'] = time.perf_counter() - t
+
+        def recover(base, chosen, reference):
+            """Retrain the chosen coordinates on retained data, starting from ``reference``."""
+            net = UnlearnNet(base, chosen, reset_reference=reference)
+            trainer(net, loss_class(), [retained_ds], [], args.recovery_epochs)
+            model = model_class()
+            model.load_state_dict(net.get_retrained_params())
+            return model
 
         reset_reference = initial if args.reset == 'initial' else None
+        num_params = sum(p.numel() for p in original.parameters())
         rows = []
-        for name in args.arms.split(','):
+        for name in [arm for arm in arms if arm != 'ssd']:  # ssd dampens; it is run below
             for mass in MASSES:
                 selected = select(scores[name], mass, args.selection)
                 count = sum(len(v) for v in selected.values())
@@ -231,13 +313,9 @@ def main():
                     chosen = selected if kind == 'score' else find_random_params_matching(scores[name], selected)
                     base = model_class()
                     base.load_state_dict(reset_parameters(original, chosen, reset_reference=reset_reference))
-                    net = UnlearnNet(base, chosen, reset_reference=reset_reference)
-                    trainer(net, loss_class(), [retained_ds], [], args.recovery_epochs)
-                    recovered = model_class()
-                    recovered.load_state_dict(net.get_retrained_params())
-                    rows.append({'arm': name, 'kind': kind, 'mass': mass,
-                                 'params_pct': 100 * count / sum(p.numel() for p in original.parameters()),
-                                 **measure(recovered, test_dataset, device, args.forget_class, gold_cache)})
+                    rows.append({'arm': name, 'kind': kind, 'mass': mass, 'params_pct': 100 * count / num_params,
+                                 **measure(recover(base, chosen, reset_reference), test_dataset, device,
+                                           args.forget_class, gold_cache)})
         # baselines that do not use a score
         tuned = trainer(copy.deepcopy(original), loss_class(), [retained_ds], [], args.recovery_epochs)
         result['reference']['finetune_all'] = measure(tuned, test_dataset, device, args.forget_class, gold_cache)
@@ -247,11 +325,21 @@ def main():
                    f'{head}.bias': torch.tensor([[args.forget_class]])}
         base = model_class()
         base.load_state_dict(reset_parameters(original, row_sel, reset_reference=reset_reference))
-        net = UnlearnNet(base, row_sel, reset_reference=reset_reference)
-        trainer(net, loss_class(), [retained_ds], [], args.recovery_epochs)
-        head_model = model_class()
-        head_model.load_state_dict(net.get_retrained_params())
-        result['reference']['output_row_reset'] = measure(head_model, test_dataset, device, args.forget_class, gold_cache)
+        result['reference']['output_row_reset'] = measure(recover(base, row_sel, reset_reference), test_dataset,
+                                                          device, args.forget_class, gold_cache)
+        # SSD runs last so it does not shift the random streams of the arms above
+        if 'ssd' in arms:
+            for alpha in args.ssd_alphas:
+                dampened, chosen = ssd_dampen(original, full_imp, forget_imp, alpha, args.ssd_lambda)
+                count = sum(len(v) for v in chosen.values())
+                row = {'arm': 'ssd', 'mass': None, 'alpha': alpha, 'lambda': args.ssd_lambda,
+                       'params_pct': 100 * count / num_params}
+                rows.append({**row, 'kind': 'dampen',
+                             **measure(dampened, test_dataset, device, args.forget_class, gold_cache)})
+                if count:  # recovery starts from the dampened values, not from a reset
+                    rows.append({**row, 'kind': 'dampen_recovered',
+                                 **measure(recover(dampened, chosen, dampened), test_dataset, device,
+                                           args.forget_class, gold_cache)})
         result.update(rows=rows, timing=timing, seconds=time.perf_counter() - started)
         with open(out_path, 'w') as f:
             json.dump(result, f)

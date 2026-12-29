@@ -162,7 +162,7 @@ and every other contrast are descriptive.
 # Once on a login node, where downloads are available:
 python -m experiments.configs.cifar100_within_class --download
 python -m experiments.configs.cifar100_within_class --describe
-sbatch queue.sh
+sbatch --partition=gpu queue.sh   # CREATE; for Leonardo see "Cluster environment"
 ```
 
 `queue.sh` is an 18-task array. Tasks 0-2 ran the follow-up controls on the pilot
@@ -183,6 +183,12 @@ Generate the summary, tables and figures from downloaded results (no checkpoints
 needed) with `python analysis/prepare_cifar100_tmlr.py --input
 stat_tests/CIFAR100_within_class --output analysis/cifar100_summary`, and separately
 for `stat_tests/CIFAR100_within_class_regularized`.
+
+### UAI 2027 follow-up campaign
+
+Frozen-mask replay, gold fidelity, a matched diagonal control, three further deletion requests, a force diagnostic and
+stability checks, all from one command on a Leonardo login node: `bash queue.sh full` (`--dry-run` shows what it would
+submit). Design, commands, costs and limits are in [experiments/uai2027/README.md](experiments/uai2027/README.md).
 
 ## TMLR experiment suites
 
@@ -253,7 +259,10 @@ It uses rank 20 and fixed 2,048-record full and target curvature samples.
 and evaluates several score arms on the *same*
 original model, so arm differences can be tested pairwise across repetitions:
 the core score, its target-independent leverage `[U U^T]_ii`, the leverage-normalized
-ratio, the contrast `[U (B - I)_+^2 U^T]_ii`, exact and Monte-Carlo diagonal TIS, a
+ratio, the contrast `[U (B - I)_+^2 U^T]_ii`, exact and Monte-Carlo diagonal TIS, the
+diagonal ratio of the core's own projected operators (`proj_diag`), Selective Synaptic
+Dampening as in its official code over an alpha grid, with and without recovery (`ssd`),
+SSD's selection ratio with this script's reset and recovery (`ssd_ratio`), a
 layer-matched random reset per arm, fine-tuning all weights, and resetting only the
 forget class's output row. Each model is measured against gold: per-class test accuracy,
 agreement and Jensen-Shannon divergence on retained-class inputs, and a linear probe for
@@ -280,11 +289,21 @@ differs from the SGD of the other suites; report that difference. Run it like v1
 
 ## Checks before a long run
 
-### Leonardo environment
+### Cluster environment
 
-`queue.sh` uses the original Leonardo account `CASD_prod`, partition
-`boost_usr_prod`, QoS `boost_qos_lprod` and `cineca-ai` module. Logs are written
-in the submission directory. Reuse your working Python environment at `venv`,
+`queue.sh` runs on King's CREATE and on CINECA Leonardo without edits. Its header
+names no account, partition or QoS; pass them when submitting:
+
+```bash
+sbatch --partition=gpu queue.sh                                                       # CREATE
+sbatch --account=CASD_prod --partition=boost_usr_prod --qos=boost_qos_lprod queue.sh  # Leonardo
+```
+
+Where `profile/deeplrn` exists (Leonardo) it loads that and `cineca-ai`. On CREATE
+(AlmaLinux 10 since its upgrade) it loads nothing unless `PYTHON_MODULE` or
+`CUDA_MODULE` names a module: the venv's pip-installed torch bundles its own CUDA.
+The old Ubuntu 22.04 Spack Python (`python/3.11.6-gcc-13.2.0`) no longer runs there,
+so a venv built on it must be rebuilt. Logs are written in the submission directory. Reuse your working Python environment at `venv`,
 or set `VENV_PATH` to its location. To inspect it in an interactive GPU allocation:
 
 ```bash
@@ -297,7 +316,7 @@ module load cineca-ai
 source venv/bin/activate
 python -c 'import torch; print(torch.__version__, torch.cuda.is_available(), torch.cuda.get_device_name(0))'
 exit
-sbatch queue.sh
+sbatch --account=CASD_prod --partition=boost_usr_prod --qos=boost_qos_lprod queue.sh
 ```
 
 `queue.sh` preserves the module's torchvision source path when activating the
