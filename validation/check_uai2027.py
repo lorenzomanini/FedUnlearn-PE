@@ -381,11 +381,13 @@ def reproduction(c, folder):
     wc.save_masks(saved / 'experiment' / 'masks.npz', {'core_10': mask('core'), 'swap_10': mask('sibling'), 'cross_10': mask(
         'unrelated'), 'leverage_10': mask('leverage'), 'random_10': mask('random')}, run.shapes)
     wc.save_masks(saved / 'controls' / 'masks.npz', {'diagonal_10': mask('diagonal_unmatched')}, run.shapes)
-    c.saved = folder / 'november'
-    (run.dir / 'reproduction.json').unlink()
+    assert json.loads((run.dir / 'reproduction.json').read_text())['saved_run'] is None
+    c.saved = folder / 'november'  # copied after this seed had already run without it
     record = run.reproduction()
     assert record['initial_identical'] and record['original_identical'] and record['max_logit_difference'] == 0
     assert list(record['mask_overlap_with_saved'].values()) == [1.] * 6
+    c.saved = None  # and removed again: the comparison stays
+    assert run.reproduction() == record
 
 
 # ---------------------------------------------------------------- smoke, saved

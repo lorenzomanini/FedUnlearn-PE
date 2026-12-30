@@ -46,6 +46,10 @@ Defaults are the account, partition and QoS already used by `queue.sh`; override
 | `UAI_CACHE` | `cached/uai2027` | checkpoints and bases, up to 22 GB (essential) or 67 GB (full) |
 | `UAI_RESULTS` | `stat_tests/UAI2027` | records, tables, figures; about 1.5 GB to download |
 
+The November runs are optional on the cluster. Only the twelve folders `seed_*_job_64920033` are used (765 MB, not in git).
+Copy them before the first submission. Without them the 36 apple golds are retrained (12 more gold tasks, 5.6 GPU-h), the
+retrained originals are not compared with November's, and Experiment 02 is not rebuilt there.
+
 A single unit can be run by hand, for example Experiment 05 for the first seed:
 `python -m experiments.uai2027.campaign seeds --task 0 --only 05`.
 

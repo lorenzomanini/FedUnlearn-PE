@@ -4,6 +4,7 @@ Notation follows the paper: U basis, A = U'HU, F = U'H_T U, g = U'grad L_T, G = 
 Sigma = A^-1 G A^-1, alpha = target share. Small matrices are NumPy float64.
 """
 
+from contextlib import contextmanager
 import copy
 
 import numpy as np
@@ -111,6 +112,19 @@ def diagonal_ratio(target, pool):
 
 # ---------------------------------------------------------------- Experiment 05
 
+@contextmanager
+def full_float32():
+    """No TF32 in convolutions. Ampere GPUs use it by default: 10 mantissa bits, so curvatures move by
+    0.2-0.8%. Training and scoring keep the default, as in November."""
+    before = torch.backends.cudnn.allow_tf32
+    torch.backends.cudnn.allow_tf32 = False
+    try:
+        yield
+    finally:
+        torch.backends.cudnn.allow_tf32 = before
+
+
+@full_float32()
 def projected_jacobian(model, dataset, basis, device, batch_size=256):
     """J_n U (N x outputs x r), logits and labels for every record, in evaluation mode.
 

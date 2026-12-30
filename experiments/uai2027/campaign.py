@@ -37,7 +37,7 @@ from fisherunlearn.information.selection import (
     find_informative_params_matching, find_random_params_matching,
 )
 from fisherunlearn.information.spectral_wip import (
-    core_score_from_subspace, score_agreement, theory_diagnostics,
+    core_score_from_subspace, make_ggn_matvec, score_agreement, theory_diagnostics,
 )
 from fisherunlearn.unlearning import UnlearnNet, reset_parameters
 
@@ -309,10 +309,20 @@ class SeedRun:
             errors = {'normalizer': relative(pool, np.diag(self.basis['evals'].double().numpy()))}
             errors.update({f'target_{k}': relative(geo.mean_curvature(W, c.rows(k)), v.double().numpy())
                            for k, v in self.basis['projected'].items()})
-            if max(errors.values()) > 1e-3:
-                raise RuntimeError(f'cached Jacobians do not reproduce the scoring matrices: {errors}')
+            # Same precision on both sides: a strict check of the Jacobians on the apple records.
+            rows, U = c.rows(plan.REQUESTS['apple']['target']), self.basis['basis'].to(c.device)
+            with geo.full_float32():
+                product = make_ggn_matvec(self.original, DataLoader(
+                    Subset(c.train, rows), batch_size=c.config['spectral_batch_size']),
+                    torch.nn.CrossEntropyLoss(), c.device)[0](U)
+                matched = relative(geo.mean_curvature(W, rows), (U.T @ product).double().cpu().numpy())
+            # The stored scoring matrices were made with TF32 convolutions, hence the wider bound.
+            if matched > 1e-3 or max(errors.values()) > 2e-2:
+                raise RuntimeError(f'cached Jacobians do not reproduce the scoring matrices: {errors}; '
+                                   f'at equal precision: {matched}')
             np.savez(path, jacobian=jacobian, logits=logits, labels=labels)
-            return {'records': len(labels), 'relative_error_against_scoring': errors}
+            return {'records': len(labels), 'relative_error_against_scoring': errors,
+                    'relative_error_at_equal_precision': matched}
 
         key = plan.fingerprint(stage='jacobian', basis=self.basis_key)
         return c.record(self.dir / 'jacobian.json', key, compute, [path])['key']
@@ -600,6 +610,13 @@ class SeedRun:
     def reproduction(self):
         """Is the retrained original the November model? Checksums, logits and masks say so."""
         c, saved = self.c, plan.saved_run(self.seed, self.c.saved) if self.c.saved else None
+        path = self.dir / 'reproduction.json'
+        if path.is_file():  # the November folder may be copied, or removed, between two submissions
+            stored = json.loads(path.read_text())
+            if saved is None:
+                return stored
+            if stored['saved_run'] is None:
+                path.unlink()
 
         def compute():
             if saved is None:
@@ -627,7 +644,7 @@ class SeedRun:
 
         key = plan.fingerprint(stage='reproduction', masks=self.masks_record('apple')['key'],
                                saved=saved.parent.name if saved else None)
-        return c.record(self.dir / 'reproduction.json', key, compute)
+        return c.record(path, key, compute)
 
     # ------------------------------------------------------------ Experiment 08
 
